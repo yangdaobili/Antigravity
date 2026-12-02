@@ -2,8 +2,13 @@
 
 import ctypes
 import os
+import sys
+import threading
 import time
+from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
+from pathlib import Path
+from uuid import UUID
 
 
 _PTR = ctypes.c_size_t
@@ -62,6 +67,10 @@ if _USER32 is not None:
     _HANDLE = wintypes.HANDLE
     _foreground = _bind(_USER32, "GetForegroundWindow", _HWND)
     _set_foreground = _bind(_USER32, "SetForegroundWindow", _BOOL, _HWND)
+    _window_rect = _bind(_USER32, "GetWindowRect", _BOOL, _HWND, ctypes.POINTER(wintypes.RECT))
+    _is_visible = _bind(_USER32, "IsWindowVisible", _BOOL, _HWND)
+    _is_iconic = _bind(_USER32, "IsIconic", _BOOL, _HWND)
+    _is_window = _bind(_USER32, "IsWindow", _BOOL, _HWND)
     _window_thread = _bind(
         _USER32, "GetWindowThreadProcessId", wintypes.DWORD, _HWND, ctypes.POINTER(wintypes.DWORD)
     )
@@ -154,6 +163,16 @@ class FocusTracker:
             if _foreground() == self.last_hwnd:
                 return
         raise RuntimeError("请先点击要改写的输入框，再试一次。")
+
+
+def restore_input_target(target: tuple[int, int | None]) -> None:
+    if get_input_target() == target:
+        return
+    if _foreground() != target[0]:
+        _set_foreground(target[0])
+        time.sleep(0.060)
+    if get_input_target() != target:
+        raise RuntimeError("原输入框的焦点已变化，请先回到原输入框再试。")
 
 
 def _open_text_clipboard(owner=None) -> None:
@@ -310,21 +329,46 @@ class UndoBuffer:
         self.original_text = None
 
 
+WM_SETFOCUS = 0x0007
+WM_KILLFOCUS = 0x0008
 WM_CLOSE = 0x0010
 WM_SETCURSOR = 0x0020
 WM_MOUSEACTIVATE = 0x0021
 WM_NCHITTEST = 0x0084
+WM_KEYDOWN = 0x0100
+WM_CHAR = 0x0102
+WM_IME_STARTCOMPOSITION = 0x010D
 WM_TIMER = 0x0113
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
+WM_MOUSEWHEEL = 0x020A
 WM_CAPTURECHANGED = 0x0215
 WM_MOUSELEAVE = 0x02A3
 WM_DPICHANGED = 0x02E0
 WM_HOTKEY = 0x0312
 WM_MODEL_RESULT = 0x8001
+WM_TEST_RESULT = 0x8002
+WM_DOCK_RESULT = 0x8003
+WM_TRAY_ICON = 0x8004
+
+EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_SYSTEM_MOVESIZEEND = 0x000B
+EVENT_SYSTEM_MINIMIZESTART = 0x0016
+EVENT_SYSTEM_MINIMIZEEND = 0x0017
+EVENT_OBJECT_LOCATIONCHANGE = 0x800B
+WINEVENT_OUTOFCONTEXT = 0
+_WINEVENT_SKIPOWNPROCESS = 2
+
+_NIM_ADD, _NIM_MODIFY, _NIM_DELETE = 0, 1, 2
+_NIF_MESSAGE, _NIF_ICON, _NIF_TIP, _NIF_INFO = 1, 2, 4, 16
+VK_TAB, VK_RETURN, VK_SHIFT, VK_CONTROL, VK_ESCAPE = 0x09, 0x0D, 0x10, 0x11, 0x1B
 MA_NOACTIVATE = 3
+MA_ACTIVATE = 1
+CFS_POINT = 2
+CFS_CANDIDATEPOS = 0x0040
 HTTRANSPARENT = -1
 HTCLIENT = 1
 
@@ -357,9 +401,49 @@ class _MonitorInfo(ctypes.Structure):
     ]
 
 
+class _CompositionForm(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.DWORD), ("point", wintypes.POINT), ("area", wintypes.RECT),
+    ]
+
+
+class _CandidateForm(ctypes.Structure):
+    _fields_ = [("index", wintypes.DWORD), *_CompositionForm._fields_]
+
+
+class _NotifyIconData(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND), ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT), ("uCallbackMessage", wintypes.UINT), ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128), ("dwState", wintypes.DWORD), ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256), ("uTimeoutOrVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64), ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", ctypes.c_ubyte * 16), ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
 if _USER32 is not None:
     _GDI32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    _IMM32 = ctypes.WinDLL("imm32", use_last_error=True)
     _WNDPROC = ctypes.WINFUNCTYPE(_LONG_PTR, _HWND, _UINT, _PTR, _LONG_PTR)
+    _WINEVENTPROC = ctypes.WINFUNCTYPE(None, _HANDLE, wintypes.DWORD, _HWND, wintypes.LONG,
+                                       wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
+    _set_win_event_hook = _bind(
+        _USER32, "SetWinEventHook", _HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE,
+        _WINEVENTPROC, wintypes.DWORD, wintypes.DWORD, _UINT,
+    )
+    _unhook_win_event = _bind(_USER32, "UnhookWinEvent", _BOOL, _HANDLE)
+    _shell_notify_icon = _bind(ctypes.WinDLL("shell32", use_last_error=True), "Shell_NotifyIconW",
+                               _BOOL, wintypes.DWORD, ctypes.POINTER(_NotifyIconData))
+    _load_icon = _bind(_USER32, "LoadIconW", wintypes.HICON, wintypes.HINSTANCE, ctypes.c_void_p)
+    _load_image = _bind(_USER32, "LoadImageW", _HANDLE, wintypes.HINSTANCE, wintypes.LPCWSTR,
+                        _UINT, ctypes.c_int, ctypes.c_int, _UINT)
+    _destroy_icon = _bind(_USER32, "DestroyIcon", _BOOL, wintypes.HICON)
+    _create_popup_menu = _bind(_USER32, "CreatePopupMenu", wintypes.HMENU)
+    _append_menu = _bind(_USER32, "AppendMenuW", _BOOL, wintypes.HMENU, _UINT, _PTR, wintypes.LPCWSTR)
+    _track_popup_menu = _bind(_USER32, "TrackPopupMenuEx", _UINT, wintypes.HMENU, _UINT,
+                              ctypes.c_int, ctypes.c_int, _HWND, ctypes.c_void_p)
+    _destroy_menu = _bind(_USER32, "DestroyMenu", _BOOL, wintypes.HMENU)
 
     class _WindowClass(ctypes.Structure):
         _fields_ = [
@@ -380,6 +464,15 @@ if _USER32 is not None:
     _register_class = _bind(_USER32, "RegisterClassExW", wintypes.ATOM, ctypes.POINTER(_WindowClass))
     _default_proc = _bind(_USER32, "DefWindowProcW", _LONG_PTR, _HWND, _UINT, _PTR, _LONG_PTR)
     _show_window = _bind(_USER32, "ShowWindow", _BOOL, _HWND, ctypes.c_int)
+    _set_focus = _bind(_USER32, "SetFocus", _HWND, _HWND)
+    _get_focus = _bind(_USER32, "GetFocus", _HWND)
+    _message_key_state = _bind(_USER32, "GetKeyState", ctypes.c_short, ctypes.c_int)
+    _ime_context = _bind(_IMM32, "ImmGetContext", _HANDLE, _HWND)
+    _ime_release = _bind(_IMM32, "ImmReleaseContext", _BOOL, _HWND, _HANDLE)
+    _ime_composition = _bind(_IMM32, "ImmSetCompositionWindow", _BOOL, _HANDLE,
+                             ctypes.POINTER(_CompositionForm))
+    _ime_candidate = _bind(_IMM32, "ImmSetCandidateWindow", _BOOL, _HANDLE,
+                           ctypes.POINTER(_CandidateForm))
     _load_cursor = _bind(_USER32, "LoadCursorW", _HANDLE, wintypes.HINSTANCE, ctypes.c_void_p)
     _set_cursor = _bind(_USER32, "SetCursor", _HANDLE, _HANDLE)
     _cursor_pos = _bind(_USER32, "GetCursorPos", _BOOL, ctypes.POINTER(wintypes.POINT))
@@ -407,17 +500,124 @@ if _USER32 is not None:
     _translate_message = _bind(_USER32, "TranslateMessage", _BOOL, ctypes.POINTER(wintypes.MSG))
     _dispatch_message = _bind(_USER32, "DispatchMessageW", _LONG_PTR, ctypes.POINTER(wintypes.MSG))
     post_quit = _bind(_USER32, "PostQuitMessage", None, ctypes.c_int)
-    _create_menu = _bind(_USER32, "CreatePopupMenu", wintypes.HMENU)
-    _append_menu = _bind(_USER32, "AppendMenuW", _BOOL, wintypes.HMENU, _UINT, _PTR, wintypes.LPCWSTR)
-    _destroy_menu = _bind(_USER32, "DestroyMenu", _BOOL, wintypes.HMENU)
-    _track_menu = _bind(_USER32, "TrackPopupMenuEx", _BOOL, wintypes.HMENU, _UINT,
-                        ctypes.c_int, ctypes.c_int, _HWND, ctypes.c_void_p)
     _register_hotkey = _bind(_USER32, "RegisterHotKey", _BOOL, _HWND, ctypes.c_int, _UINT, _UINT)
     _unregister_hotkey = _bind(_USER32, "UnregisterHotKey", _BOOL, _HWND, ctypes.c_int)
     _monitor_from_point = _bind(_USER32, "MonitorFromPoint", _HANDLE, wintypes.POINT, wintypes.DWORD)
     _monitor_info = _bind(_USER32, "GetMonitorInfoW", _BOOL, _HANDLE, ctypes.POINTER(_MonitorInfo))
     _dpi_for_window = _bind(_USER32, "GetDpiForWindow", _UINT, _HWND)
     message_box = _bind(_USER32, "MessageBoxW", ctypes.c_int, _HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, _UINT)
+
+
+class WindowEventHook:
+    """Receive native window events on the thread running the capsule message loop."""
+
+    def __init__(self, *, on_foreground, on_window_event):
+        self.tracked_hwnd = None
+        self._handles = []
+
+        def dispatch(hook, event, hwnd, id_object, id_child, thread, time_ms):
+            if event == EVENT_SYSTEM_FOREGROUND:
+                on_foreground()
+            elif (hwnd and hwnd == self.tracked_hwnd and id_object == id_child == 0
+                  and event in (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+                                EVENT_SYSTEM_MINIMIZEEND, EVENT_OBJECT_LOCATIONCHANGE)):
+                on_window_event(event, hwnd)
+
+        self._callback = _WINEVENTPROC(dispatch)
+        try:
+            for first, last in ((EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                                (EVENT_SYSTEM_MOVESIZEEND, EVENT_OBJECT_LOCATIONCHANGE)):
+                # Moving the capsule and opening its own panels must not queue more hook events.
+                flags = WINEVENT_OUTOFCONTEXT | _WINEVENT_SKIPOWNPROCESS
+                handle = _set_win_event_hook(first, last, None, self._callback, 0, 0, flags)
+                if handle:
+                    self._handles.append(handle)
+        except BaseException:
+            self.close()
+            raise
+
+    def set_tracked_hwnd(self, hwnd: int | None):
+        self.tracked_hwnd = hwnd
+
+    def close(self):
+        self.tracked_hwnd = None
+        for handle in self._handles:
+            _unhook_win_event(handle)
+        self._handles.clear()
+        self._callback = None
+
+
+def _notification_text(text, capacity):
+    return text.encode("utf-16-le")[:2 * (capacity - 1)].decode("utf-16-le", errors="ignore")
+
+
+class TrayIcon:
+    """Own a notification-area registration and its file-based icon, if loaded."""
+
+    def __init__(self, hwnd):
+        self.hwnd = hwnd
+        self.added = False
+        self._owned_icon = None
+
+    def _data(self, flags):
+        return _NotifyIconData(cbSize=ctypes.sizeof(_NotifyIconData), hWnd=self.hwnd, uID=1, uFlags=flags)
+
+    def add(self, tooltip="提示词胶囊"):
+        if self.added:
+            return True
+        roots = [Path(__file__).resolve().parents[1]]
+        if bundle := getattr(sys, "_MEIPASS", None):
+            roots.append(Path(bundle))
+        for root in roots:
+            path = root / "assets" / "icon.ico"
+            if path.is_file():
+                self._owned_icon = _load_image(None, str(path), 1, 16, 16, 0x0010)  # IMAGE_ICON, LR_LOADFROMFILE
+                if self._owned_icon:
+                    break
+        data = self._data(_NIF_MESSAGE | _NIF_ICON | _NIF_TIP)
+        data.uCallbackMessage = WM_TRAY_ICON
+        data.hIcon = self._owned_icon or _load_icon(None, 32512)
+        data.szTip = _notification_text(tooltip, 128)
+        self.added = bool(_shell_notify_icon(_NIM_ADD, ctypes.byref(data)))
+        if not self.added:
+            self.close()
+        return self.added
+
+    def notify(self, title, text):
+        if self.added:
+            data = self._data(_NIF_INFO)
+            data.szInfoTitle = _notification_text(title, 64)
+            data.szInfo = _notification_text(text, 256)
+            data.dwInfoFlags = 1  # NIIF_INFO
+            _shell_notify_icon(_NIM_MODIFY, ctypes.byref(data))
+
+    def close(self):
+        try:
+            if self.added:
+                self.added = False
+                data = self._data(0)
+                _shell_notify_icon(_NIM_DELETE, ctypes.byref(data))
+        finally:
+            if self._owned_icon:
+                _destroy_icon(self._owned_icon)
+                self._owned_icon = None
+
+
+def popup_menu(hwnd, items):
+    """Display the tray menu at the pointer and return the selected command ID."""
+    menu = _create_popup_menu()
+    if not menu:
+        return 0
+    try:
+        for command, label in items:
+            if not _append_menu(menu, 0, command, label):
+                return 0
+        _set_foreground(hwnd)
+        x, y = cursor_position()
+        return _track_popup_menu(menu, 0x0182, x, y, hwnd, None)  # RETURNCMD | NONOTIFY | RIGHTBUTTON
+    finally:
+        _destroy_menu(menu)
+        _post_message(hwnd, 0, 0, 0)  # WM_NULL resets the notification-area menu state.
 
 
 def is_antigravity_foreground(own_pid: int, last_state: bool = True) -> bool:
@@ -427,6 +627,10 @@ def is_antigravity_foreground(own_pid: int, last_state: bool = True) -> bool:
     pid = _window_pid(hwnd)
     if pid == own_pid:
         return last_state
+    return not _is_iconic(hwnd) and _matches_antigravity(hwnd, pid)
+
+
+def _matches_antigravity(hwnd, pid):
     title = ctypes.create_unicode_buffer(_title_length(hwnd) + 1)
     _get_title(hwnd, title, len(title))
     if "antigravity" in title.value.casefold():
@@ -441,6 +645,228 @@ def is_antigravity_foreground(own_pid: int, last_state: bool = True) -> bool:
                     and "antigravity" in os.path.basename(image.value).casefold())
     finally:
         _close_handle(process)
+
+
+def _available_window(hwnd):
+    return bool(hwnd and _is_window(hwnd) and _is_visible(hwnd) and not _is_iconic(hwnd))
+
+
+def _is_antigravity_hwnd(hwnd: int) -> bool:
+    return _available_window(hwnd) and _matches_antigravity(hwnd, _window_pid(hwnd))
+
+
+def active_antigravity_hwnd(own_pid: int, last_hwnd: int | None = None) -> int | None:
+    hwnd = _foreground()
+    if hwnd and _window_pid(hwnd) == own_pid:
+        hwnd = last_hwnd
+    return hwnd if hwnd and _is_antigravity_hwnd(hwnd) else None
+
+
+def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    rect = wintypes.RECT()
+    if (_available_window(hwnd) and _window_rect(hwnd, ctypes.byref(rect))
+            and rect.right > rect.left and rect.bottom > rect.top):
+        return rect.left, rect.top, rect.right, rect.bottom
+    return None
+
+
+def window_dpi(hwnd: int) -> int:
+    return _dpi_for_window(hwnd) or 96
+
+
+def compute_dock_position(input_rect, dpi, work_area):
+    from .glass_ui import CAPSULE_HEIGHT, dpi_scale
+
+    left, top, right, _ = input_rect
+    _, work_top, _, work_bottom = work_area
+    scale = dpi_scale(dpi)
+    height = round(CAPSULE_HEIGHT * scale)
+    top_y = top - height - round(12 * scale)
+    return (left + right) // 2, min(max(work_top, top_y), max(work_top, work_bottom - height))
+
+
+_CLSID_UI_AUTOMATION = UUID("FF48DBA4-60EF-4201-AA87-54103EEF594E").bytes_le
+_IID_UI_AUTOMATION = UUID("30CBE57D-D9D0-452A-AB13-7AC5AC4825EE").bytes_le
+_COM_PTR = ctypes.c_void_p
+_HRESULT = ctypes.c_long
+_COM_OUT = ctypes.POINTER(_COM_PTR)
+
+
+class _VariantValue(ctypes.Union):
+    _fields_ = [("bstr", _COM_PTR), ("boolean", ctypes.c_short), ("integer", ctypes.c_int),
+                # BRECORD has two pointers, which makes VARIANT 24 bytes on 64-bit Windows.
+                ("record", _COM_PTR * 2), ("real", ctypes.c_double)]
+
+
+class _Variant(ctypes.Structure):
+    _fields_ = [("vt", ctypes.c_ushort), ("reserved", ctypes.c_ushort * 3), ("value", _VariantValue)]
+
+
+if _USER32 is not None:
+    _OLE32 = ctypes.WinDLL("ole32")
+    _OLEAUT32 = ctypes.WinDLL("oleaut32")
+    _co_initialize = _bind(_OLE32, "CoInitializeEx", _HRESULT, _COM_PTR, wintypes.DWORD)
+    _co_uninitialize = _bind(_OLE32, "CoUninitialize", None)
+    _co_create = _bind(_OLE32, "CoCreateInstance", _HRESULT,
+                       ctypes.c_char_p, _COM_PTR, wintypes.DWORD, ctypes.c_char_p, _COM_OUT)
+    _alloc_bstr = _bind(_OLEAUT32, "SysAllocString", _COM_PTR, wintypes.LPCWSTR)
+    _free_bstr = _bind(_OLEAUT32, "SysFreeString", None, _COM_PTR)
+
+
+def _com_method(interface, slot, result, *arguments):
+    vtable = ctypes.cast(interface, ctypes.POINTER(_COM_OUT))[0]
+    return ctypes.WINFUNCTYPE(result, _COM_PTR, *arguments)(vtable[slot])
+
+
+def _com_release(interface):
+    if interface:
+        _com_method(interface, 2, wintypes.ULONG)(interface)  # IUnknown::Release
+
+
+def _com_interface(interface, slot, types, *arguments):
+    result = _COM_PTR()
+    method = _com_method(interface, slot, _HRESULT, *types, _COM_OUT)
+    if method(interface, *arguments, ctypes.byref(result)) < 0:
+        _com_release(result)
+        return None
+    return result
+
+
+def _property_condition(automation, property_id, value):
+    if isinstance(value, str):
+        bstr = _alloc_bstr(value)
+        if not bstr:
+            return None
+        variant = _Variant(vt=8, value=_VariantValue(bstr=bstr))  # VT_BSTR
+        try:
+            return _com_interface(automation, 23, (ctypes.c_int, _Variant), property_id, variant)
+        finally:
+            _free_bstr(bstr)
+    variant = (_Variant(vt=11, value=_VariantValue(boolean=-1)) if value is True  # VT_BOOL
+               else _Variant(vt=3, value=_VariantValue(integer=value)))  # VT_I4
+    return _com_interface(automation, 23, (ctypes.c_int, _Variant), property_id, variant)
+
+
+@contextmanager
+def _uia_client():
+    if _USER32 is None or _co_initialize(None, 0) < 0:  # COINIT_MULTITHREADED
+        yield None
+        return
+    with ExitStack() as stack:
+        stack.callback(_co_uninitialize)
+        automation = _COM_PTR()
+        stack.callback(_com_release, automation)
+        # COM loads the registered UIAutomationCore in-process server.
+        if _co_create(_CLSID_UI_AUTOMATION, None, 1, _IID_UI_AUTOMATION, ctypes.byref(automation)) < 0:
+            yield None
+            return
+        primary = _property_condition(automation, 30011, "antigravity.agentSidePanelInputBox")
+        stack.callback(_com_release, primary)
+        focus = _property_condition(automation, 30008, True)
+        stack.callback(_com_release, focus)
+        combo = _property_condition(automation, 30003, 50003)
+        stack.callback(_com_release, combo)
+        fallback = _com_interface(automation, 25, (_COM_PTR, _COM_PTR), focus, combo) if focus and combo else None
+        stack.callback(_com_release, fallback)
+        yield automation, (primary, fallback)
+
+
+def _valid_input_rect(rect, window):
+    left, top, right, bottom = rect
+    wl, wt, wr, wb = window
+    return (right - left >= 120 and bottom - top >= 20 and wl - 24 <= left and wt - 24 <= top
+            and right <= wr + 24 and bottom <= wb + 24)
+
+
+def _find_input_rect(client, hwnd, win_rect):
+    if client is None:
+        return None
+    automation, conditions = client
+    root = _com_interface(automation, 6, (_HWND,), hwnd)  # ElementFromHandle
+    if not root:
+        return None
+    try:
+        for condition in filter(None, conditions):
+            element = _com_interface(root, 5, (ctypes.c_int, _COM_PTR), 4, condition)  # FindFirst, descendants
+            if not element:
+                continue
+            try:
+                rect = wintypes.RECT()
+                bounds = _com_method(element, 43, _HRESULT, ctypes.POINTER(wintypes.RECT))
+                if bounds(element, ctypes.byref(rect)) >= 0:
+                    result = rect.left, rect.top, rect.right, rect.bottom
+                    if _valid_input_rect(result, win_rect):
+                        return result
+            finally:
+                _com_release(element)
+        return None
+    finally:
+        _com_release(root)
+
+
+class InputBoxDockProbe:
+    """Run UI Automation on one MTA thread and publish the latest result to the owner."""
+
+    def __init__(self, owner_hwnd: int):
+        self._owner_hwnd = owner_hwnd
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._pending = self._result = None
+        self._generation = 0
+        self._thread = threading.Thread(target=self._run, name="InputBoxDockProbe", daemon=True)
+        self._thread.start()
+
+    def request(self, target_hwnd, win_rect):
+        with self._lock:
+            if not self._stop.is_set():
+                self._pending = target_hwnd, win_rect
+                self._wake.set()
+
+    def pop_result(self):
+        with self._lock:
+            result, self._result = self._result, None
+            return result
+
+    def clear(self):
+        with self._lock:
+            self._pending = self._result = None
+            self._generation += 1
+
+    def close(self):
+        with self._lock:
+            self._stop.set()
+            self._pending = self._result = None
+            self._wake.set()
+        self._thread.join()
+
+    def _run(self):
+        self._wake.wait()
+        if self._stop.is_set():
+            return
+        with _uia_client() as client:
+            while True:
+                self._wake.wait()
+                with self._lock:
+                    if self._stop.is_set():
+                        return
+                    request, self._pending = self._pending, None
+                    generation = self._generation
+                    self._wake.clear()
+                if request is None:
+                    continue
+                rect = _find_input_rect(client, *request)
+                with self._lock:
+                    if self._stop.is_set() or generation != self._generation:
+                        continue
+                    notify = self._result is None
+                    self._result = (*request, rect)
+                    if notify and not post_message(self._owner_hwnd, WM_DOCK_RESULT):
+                        self._result = None
+
+
+def key_down(key):
+    return bool(_USER32 is not None and _message_key_state(key) & 0x8000)
 
 
 def signed_point(value):
@@ -461,19 +887,6 @@ def monitor_work_area(x, y, *, nearest=True):
         rect = info.work
         return rect.left, rect.top, rect.right, rect.bottom
     return None
-
-
-def enable_menu_theme():
-    # Ordinal 135 has a different signature on Windows builds before 18362.
-    import sys
-
-    if sys.getwindowsversion().build >= 18362:
-        try:
-            theme = ctypes.WinDLL("uxtheme")
-            ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_int)((135, theme))(1)
-            ctypes.WINFUNCTYPE(None)((136, theme))()
-        except (OSError, AttributeError):
-            pass
 
 
 def premultiplied_bgra(image):
@@ -547,9 +960,13 @@ _CLASS_NAME = "AntigravityPromptCapsule.Layered"
 
 
 def _window_proc(hwnd, message, wparam, lparam):
-    if message == WM_MOUSEACTIVATE:
-        return MA_NOACTIVATE
     window = _windows.get(hwnd)
+    if message == WM_MOUSEACTIVATE:
+        if window is not None and window.activatable:
+            return MA_ACTIVATE
+        return MA_NOACTIVATE
+    if message == WM_IME_STARTCOMPOSITION and window is not None and window.activatable:
+        window._position_ime()
     if window is not None and window.handler is not None:
         try:
             result = window.handler(window, message, wparam, lparam)
@@ -563,7 +980,7 @@ def _window_proc(hwnd, message, wparam, lparam):
 
 
 class LayeredWindow:
-    def __init__(self, title, handler=None, *, owner=None):
+    def __init__(self, title, handler=None, *, owner=None, activatable: bool = False):
         global _window_proc_callback
         if os.name != "nt":
             raise OSError("Layered windows require Windows.")
@@ -575,7 +992,11 @@ class LayeredWindow:
             if not _register_class(ctypes.byref(cls)):
                 raise ctypes.WinError(ctypes.get_last_error())
             _window_proc_callback = callback
-        style = 0x00080000 | 0x00000008 | 0x08000000 | 0x00000080
+        style = 0x00080000 | 0x00000008 | 0x00000080
+        if not activatable:
+            style |= 0x08000000  # WS_EX_NOACTIVATE
+        self.activatable = activatable
+        self.ime_anchor = None
         self.handler = handler
         self.surface = LayeredSurface()
         self.hwnd = _create_window(style, _CLASS_NAME, title, 0x80000000,
@@ -591,7 +1012,7 @@ class LayeredWindow:
 
     @property
     def dpi(self):
-        return _dpi_for_window(self.hwnd) or 96
+        return window_dpi(self.hwnd)
 
     def present(self, image, x, y, alpha=255):
         if image is not self._image:
@@ -607,6 +1028,36 @@ class LayeredWindow:
             _show_window(self.hwnd, 4 if visible else 0)  # SW_SHOWNOACTIVATE / SW_HIDE
             self.visible = visible
 
+    def focus(self):
+        if not self.activatable:
+            return False
+        if _foreground() != self.hwnd:
+            _set_foreground(self.hwnd)
+        if _foreground() == self.hwnd:
+            _set_focus(self.hwnd)
+        return _get_focus() == self.hwnd
+
+    def set_ime_anchor(self, x: int | None = None, y: int | None = None):
+        anchor = (x, y) if x is not None and y is not None else None
+        if anchor != self.ime_anchor:
+            self.ime_anchor = anchor
+            if self.activatable and _get_focus() == self.hwnd:
+                self._position_ime()
+
+    def _position_ime(self):
+        if self.ime_anchor is None:
+            return
+        context = _ime_context(self.hwnd)
+        if context:
+            try:
+                point = wintypes.POINT(*self.ime_anchor)
+                form = _CompositionForm(style=CFS_POINT, point=point)
+                candidate = _CandidateForm(style=CFS_CANDIDATEPOS, point=point)
+                _ime_composition(context, ctypes.byref(form))
+                _ime_candidate(context, ctypes.byref(candidate))
+            finally:
+                _ime_release(self.hwnd, context)
+
     def close(self):
         if self.hwnd:
             _windows.pop(self.hwnd, None)
@@ -614,6 +1065,7 @@ class LayeredWindow:
             self.surface.close()
             self.hwnd = None
             self._image = self._pixels = None
+            self.handler = None
 
     def timer(self, identifier, milliseconds=None):
         if milliseconds is None:
@@ -621,8 +1073,8 @@ class LayeredWindow:
         elif not _set_timer(self.hwnd, identifier, milliseconds, None):
             raise ctypes.WinError(ctypes.get_last_error())
 
-    def send(self, message):
-        return _send_message(self.hwnd, message, 0, 0)
+    def send(self, message, wparam=0, lparam=0):
+        return _send_message(self.hwnd, message, wparam, lparam)
 
     def track_mouse_leave(self):
         event = _TrackMouseEvent(size=ctypes.sizeof(_TrackMouseEvent), flags=2, hwnd=self.hwnd)
@@ -636,7 +1088,7 @@ class LayeredWindow:
             _release_capture()
 
     def set_cursor(self, kind):
-        cursor = {"drag": 32646, "button": 32649}.get(kind, 32512)
+        cursor = {"drag": 32646, "button": 32649, "text": 32513}.get(kind, 32512)
         _set_cursor(_load_cursor(None, cursor))
 
     def register_hotkey(self):
@@ -644,20 +1096,6 @@ class LayeredWindow:
 
     def unregister_hotkey(self):
         _unregister_hotkey(self.hwnd, 1)
-
-    def menu(self, items):
-        handle = _create_menu()
-        if not handle:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            for identifier, label, checked in items:
-                flags = 0x0800 if label is None else (0x0008 if checked else 0)
-                if not _append_menu(handle, flags, identifier, label):
-                    raise ctypes.WinError(ctypes.get_last_error())
-            x, y = cursor_position()
-            return _track_menu(handle, 0x0100 | 0x0080 | 0x0002, x, y, self.hwnd, None)
-        finally:
-            _destroy_menu(handle)
 
 
 def message_loop():

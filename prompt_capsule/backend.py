@@ -1,12 +1,15 @@
 """配置、密钥存储和提示词改写。"""
 
 import ctypes
+import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from ctypes import wintypes
@@ -27,18 +30,48 @@ def _default_rules_path() -> Path:
 RULES_PATH = _default_rules_path()
 DEFAULT_CONFIG = {
     "provider": "antigravity",
-    "model": "gemini-3.8-flash-low",
+    "model": "gemini-4-hydrogen-low",
     "style_mode": "concise",
+    "prompt_scene": "general",
     "api_base_url": "",
     "window_pos": None,
     "only_in_antigravity": False,
+    "dock_to_input": True,
 }
+PROMPT_SCENES = (("general", "通用"), ("coding", "编程"), ("writing", "写作"))
+_SCENE_INSTRUCTIONS = {
+    "general": "当前场景：通用日常。按五要素自然补全角色、背景、任务与输出结构。",
+    "coding": "当前场景：编程开发。严格约束修改范围，原样保留文件名、命令与报错栈，明确输出步骤与自检验证要求。",
+    "writing": "当前场景：内容写作。明确目标读者、表达风格、结构篇幅，并禁止杜撰事实或数据。",
+}
+BUILTIN_MODELS = (
+    ("", "自动默认 · 防失效"),
+    ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen · 极速"),
+    ("gemini-4-carbon-low", "Gemini 4 Carbon · 精修"),
+    ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 · 文笔"),
+)
+API_PRESETS = (
+    ("deepseek", "DeepSeek", "https://api.deepseek.com", "deepseek-chat"),
+    ("gemini", "Gemini直连", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+    ("siliconflow", "硅基流动", "https://api.siliconflow.cn/v1", "Qwen/Qwen2.5-72B-Instruct"),
+    ("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
+    ("custom", "自定义", "", ""),
+)
 SCHEMA = {
     "type": "object",
     "properties": {
         "action_type": {"type": "string", "enum": ["rewrite", "clarify"]},
         "optimized_prompt": {"type": "string"},
         "explanation": {"type": "string"},
+        "questions": {
+            "type": "array", "maxItems": 3,
+            "items": {
+                "type": "object",
+                "properties": {key: {"type": "string"} for key in ("id", "label", "placeholder")},
+                "required": ["id", "label", "placeholder"],
+                "additionalProperties": False,
+            },
+        },
     },
     "required": ["action_type", "optimized_prompt", "explanation"],
     "additionalProperties": False,
@@ -46,10 +79,36 @@ SCHEMA = {
 
 
 @dataclass(frozen=True)
+class ClarifyQuestion:
+    id: str
+    label: str
+    placeholder: str = ""
+
+
+@dataclass(frozen=True)
 class OptimizeResult:
     optimized_prompt: str
     explanation: str
     action_type: str
+    questions: tuple[ClarifyQuestion, ...] = ()
+
+
+def compose_clarified_prompt(
+    base_prompt: str,
+    questions: tuple[ClarifyQuestion, ...] | list[ClarifyQuestion],
+    answers: dict[str, str],
+) -> str:
+    values = [(question, (answers.get(question.id) or "").strip()) for question in questions]
+    replacements = {f"{{{{{question.id}}}}}": answer or "（请按通用最佳方案处理）"
+                    for question, answer in values}
+    tokens = [token for token in replacements if token in base_prompt]
+    if tokens:
+        # Replace in one pass so the user's own text is preserved verbatim.
+        return re.sub("|".join(map(re.escape, tokens)), lambda match: replacements[match[0]], base_prompt)
+    filled = [f"- {question.label}：{answer}" for question, answer in values if answer]
+    if filled:
+        return base_prompt.rstrip() + "\n\n【补充关键信息】\n" + "\n".join(filled)
+    return base_prompt.strip()
 
 
 def _write_bytes(path: Path, data: bytes, *, overwrite: bool = True) -> None:
@@ -81,7 +140,16 @@ def load_config() -> dict:
         raise RuntimeError("无法读取胶囊配置，请检查 config.json。") from None
     if not isinstance(cfg, dict):
         raise RuntimeError("胶囊配置 config.json 应为 JSON 对象。")
-    return {**DEFAULT_CONFIG, **cfg}
+    config = {**DEFAULT_CONFIG, **cfg}
+    scene = config["prompt_scene"]
+    if not isinstance(scene, str) or scene not in _SCENE_INSTRUCTIONS:
+        config["prompt_scene"] = DEFAULT_CONFIG["prompt_scene"]
+    model = config["model"]
+    if config["provider"] == "antigravity" and (
+        model is None or (isinstance(model, str) and model.startswith("gemini-3.8-flash"))
+    ):
+        config["model"] = DEFAULT_CONFIG["model"]
+    return config
 
 
 def save_config(cfg: dict) -> None:
@@ -121,8 +189,26 @@ def _dpapi(data: bytes, *, protect: bool) -> bytes:
             free(output.pbData)
 
 
+def _api_key_path(path: Path | None) -> Path:
+    return Path(path) if path is not None else CONFIG_DIR / "secret.dpapi"
+
+
+def has_api_key(path: Path | None = None) -> bool:
+    return _api_key_path(path).is_file()
+
+
+def delete_api_key(path: Path | None = None) -> bool:
+    try:
+        _api_key_path(path).unlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise RuntimeError("无法清除已保存的 API 密钥。") from None
+    return True
+
+
 def save_api_key(api_key: str, path: Path | None = None) -> Path:
-    destination = path if path is not None else CONFIG_DIR / "secret.dpapi"
+    destination = _api_key_path(path)
     try:
         encrypted = _dpapi(api_key.encode("utf-8"), protect=True)
         _write_bytes(destination, encrypted)
@@ -132,7 +218,7 @@ def save_api_key(api_key: str, path: Path | None = None) -> Path:
 
 
 def load_api_key(path: Path | None = None) -> str:
-    source = path if path is not None else CONFIG_DIR / "secret.dpapi"
+    source = _api_key_path(path)
     try:
         encrypted = source.read_bytes()
         return _dpapi(encrypted, protect=False).decode("utf-8")
@@ -178,7 +264,24 @@ def _result(value: object) -> OptimizeResult:
         explanation = value.get("explanation")
         if (action in ("rewrite", "clarify") and isinstance(prompt, str) and prompt.strip()
                 and isinstance(explanation, str) and explanation.strip()):
-            return OptimizeResult(prompt, explanation, action)
+            questions = []
+            raw_questions = value.get("questions")
+            if isinstance(raw_questions, list):
+                for index, item in enumerate(raw_questions, 1):
+                    if not isinstance(item, dict):
+                        continue
+                    label = item.get("label")
+                    if not isinstance(label, str) or not label.strip():
+                        continue
+                    question_id = item.get("id")
+                    placeholder = item.get("placeholder")
+                    questions.append(ClarifyQuestion(
+                        question_id.strip() if isinstance(question_id, str) and question_id.strip() else f"q{index}",
+                        label.strip(), placeholder if isinstance(placeholder, str) else "",
+                    ))
+                    if len(questions) == 3:
+                        break
+            return OptimizeResult(prompt, explanation, action, tuple(questions))
     raise RuntimeError("模型返回的改写结果不完整，请重试。")
 
 
@@ -208,26 +311,27 @@ def _parse_agy_output(stdout: bytes) -> OptimizeResult:
     return _result(structured) if structured else _extract_result(envelope.get("response", ""))
 
 
-def _optimize_agy(full_prompt: str, model_name: str) -> OptimizeResult:
+def _optimize_agy(full_prompt: str, model_name: str, *, timeout: int = 70) -> OptimizeResult:
     agy_exe = _find_agy()
     isolated_ws = Path(tempfile.gettempdir()) / "prompt_capsule_isolated_ws"
     schema_path = isolated_ws / "schema.json"
     _write_json(schema_path, SCHEMA)
+    model_args = ["--model", model_name] if model_name != "" else []
     try:
         process = subprocess.run(
             [
                 str(agy_exe),
-                "--model", model_name,
+                *model_args,
                 "--output-format", "json",
                 "--json-schema", str(schema_path),
                 "--disable-slash-commands",
-                "--print-timeout", "60s",
+                "--print-timeout", f"{min(60, timeout)}s",
                 f"-p={full_prompt}",
             ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             cwd=str(isolated_ws),
-            timeout=70,
+            timeout=timeout,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired:
@@ -242,13 +346,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _optimize_api(full_prompt: str, cfg: dict) -> OptimizeResult:
-    base_url = cfg["api_base_url"].strip().rstrip("/")
+def _api_completion(full_prompt: str, cfg: dict, api_key: str, *, max_tokens: int | None = None) -> str:
+    base_url = str(cfg.get("api_base_url") or "").strip().rstrip("/")
     if not base_url.startswith(("https://", "http://")):
         raise RuntimeError("请先配置 OpenAI 兼容 API 的 HTTP 或 HTTPS 地址。")
-    body = {"model": cfg["model"], "messages": [{"role": "user", "content": full_prompt}]}
+    model = str(cfg.get("model") or "").strip()
+    if not model:
+        raise RuntimeError("请先填写直连 API 的模型名称。")
+    body = {"model": model, "messages": [{"role": "user", "content": full_prompt}], "temperature": 0.3}
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
     headers = {"Content-Type": "application/json"}
-    api_key = load_api_key()
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
@@ -257,15 +365,52 @@ def _optimize_api(full_prompt: str, cfg: dict) -> OptimizeResult:
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers=headers,
         )
-        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=60) as response:
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=30 if max_tokens else 60) as response:
             envelope = json.load(response)
         content = envelope["choices"][0]["message"]["content"]
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Empty completion")
     except urllib.error.HTTPError as error:
         error.close()
         raise RuntimeError(f"兼容 API 请求失败（HTTP {error.code}）。") from None
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
+    except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError):
         raise RuntimeError("兼容 API 请求失败，请检查服务地址、密钥和网络。") from None
-    return _extract_result(content)
+    return content
+
+
+def _optimize_api(full_prompt: str, cfg: dict, api_key_override: str | None = None) -> OptimizeResult:
+    api_key = load_api_key() if api_key_override is None else api_key_override
+    return _extract_result(_api_completion(full_prompt, cfg, api_key))
+
+
+def test_connection(cfg: dict, temp_api_key: str | None = None) -> tuple[bool, str, float]:
+    start = time.monotonic()
+    provider = cfg.get("provider")
+    key = temp_api_key or ""
+    try:
+        if provider == "antigravity":
+            model = cfg.get("model")
+            if model is None:
+                model = DEFAULT_CONFIG["model"]
+            _optimize_agy('仅返回 JSON：{"action_type":"rewrite","optimized_prompt":"OK","explanation":"OK"}',
+                          model, timeout=30)
+            message = "内置模型连接正常"
+        elif provider == "openai_compatible":
+            key = key or load_api_key()
+            _api_completion("只回复 OK。", cfg, key, max_tokens=16)
+            message = "直连 API 畅通"
+        else:
+            raise RuntimeError("配置中的模型服务不可用，请检查 provider。")
+    except (RuntimeError, OSError) as error:
+        if provider == "antigravity":
+            message = "内置模型连接失败，请检查 agy 的安装、登录状态和网络。"
+        else:
+            message = str(error) if isinstance(error, RuntimeError) else "无法连接，请检查配置和网络。"
+        if key:
+            message = message.replace(key, "••••")
+        return False, message, time.monotonic() - start
+    elapsed = time.monotonic() - start
+    return True, f"{message}（耗时 {elapsed:.1f} 秒）", elapsed
 
 
 def optimize_text(user_text: str) -> OptimizeResult:
@@ -273,8 +418,11 @@ def optimize_text(user_text: str) -> OptimizeResult:
     style = cfg["style_mode"]
     if style not in ("concise", "detailed"):
         raise RuntimeError("提示词档位须为 concise 或 detailed。")
+    scene = cfg["prompt_scene"]
+    if not isinstance(scene, str) or scene not in _SCENE_INSTRUCTIONS:
+        scene = DEFAULT_CONFIG["prompt_scene"]
     full_prompt = (
-        f"{load_rules_text()}\n\n当前档位：{style}\n"
+        f"{load_rules_text()}\n\n当前档位：{style}\n{_SCENE_INSTRUCTIONS[scene]}\n"
         "请勿调用任何工具，仅对下方【用户原始输入】进行提示词改写并按 JSON Schema 输出。\n"
         f"JSON Schema: {json.dumps(SCHEMA, ensure_ascii=False)}\n\n"
         f"【用户原始输入】\n{user_text}"

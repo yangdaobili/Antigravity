@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw, ImageFilter
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from prompt_capsule import glass_ui
+from prompt_capsule import backend, glass_ui
 
 
 def make_icon(path: Path) -> None:
@@ -33,42 +33,55 @@ def make_icon(path: Path) -> None:
 
 
 def make_preview(path: Path) -> None:
-    canvas = Image.new("RGBA", (1920, 980), "#101521")
+    dpi = 120
+    scale = glass_ui.dpi_scale(dpi)
+    canvas = Image.new("RGBA", (1920, 1080), "#101521")
     draw = ImageDraw.Draw(canvas)
     title = glass_ui._font(54, chinese=True, bold=True)
     heading = glass_ui._font(30, chinese=True, bold=True)
     label = glass_ui._font(22, chinese=True)
-    draw.text((70, 55), "提示词胶囊", font=title, fill="#F0F4FF")
-    draw.text((74, 131), "PromptCapsule / Windows", font=label, fill="#9BB8FF")
+    draw.text((70, 46), "提示词胶囊", font=title, fill="#F0F4FF", anchor="lt")
+    draw.text((74, 114), "PromptCapsule v0.2.0 · Windows", font=label, fill="#9BB8FF", anchor="lt")
 
-    # Render the live controls at 200% DPI, including their transparent glass layers.
     toast = glass_ui.ToastBubble(
-        "补全了写作任务与输出格式。\n请确认主题和目标读者。",
-        copy_text="请根据主题和目标读者拟写文案。",
+        "明确了文案任务、读者与输出格式。\n增加了正文的篇幅要求。",
+        copy_text="为首次购买的读者写一篇产品介绍，提供标题和 150 字以内的正文。",
+        can_bookmark=True,
     )
+    settings = glass_ui.SettingsPanel(backend.DEFAULT_CONFIG)
     themes = (
         (70, True, "深色主题", "#202B42", "#718FB5", "#F1F5FF", "#BFCDE7"),
         (980, False, "浅色主题", "#E6EDFB", "#90B1EA", "#18304F", "#3F577A"),
     )
     for left, dark, name, background, accent, ink, secondary in themes:
-        card = Image.new("RGBA", (870, 733), background)
+        card = Image.new("RGBA", (870, 856), background)
         color = tuple(bytes.fromhex(accent[1:]))
         spotlight = Image.new("RGBA", card.size)
-        ImageDraw.Draw(spotlight).ellipse((325, 110, 1070, 805), fill=(*color, 200))
+        ImageDraw.Draw(spotlight).ellipse((240, 70, 1050, 830), fill=(*color, 175))
         card.alpha_composite(spotlight.filter(ImageFilter.GaussianBlur(126)))
-        mask = Image.new("L", card.size)
-        ImageDraw.Draw(mask).rounded_rectangle((0, 0, 869, 732), radius=38, fill=255)
-        canvas.paste(card, (left, 185), mask)
-        draw.text((left + 48, 218), name, font=heading, fill=ink)
-        draw.text((left + 48, 282), "初始状态", font=label, fill=secondary)
-        draw.text((left + 48, 465), "改写后 · 撤销与改动说明", font=label, fill=secondary)
-        capsule = glass_ui.render_capsule(192, dark).image
-        expanded = glass_ui.render_capsule(192, dark, undo_progress=1).image
-        bubble = toast.render(192, dark).image
-        for frame, top in ((capsule, 315), (expanded, 497), (bubble, 606)):
-            canvas.alpha_composite(frame, (left + 48 - 28, top))
 
-    canvas.convert("RGB").save(path, optimize=True)
+        card_draw = ImageDraw.Draw(card)
+        card_draw.text((48, 35), name, font=heading, fill=ink, anchor="lt")
+        card_draw.text((48, 123), "初始状态", font=label, fill=secondary, anchor="lm")
+        card_draw.text((48, 195), "改写后", font=label, fill=secondary, anchor="lm")
+
+        frames = (
+            (glass_ui.render_capsule(dpi, dark), 98),
+            (glass_ui.render_capsule(dpi, dark, undo_progress=1), 170),
+            (toast.render(dpi, dark), 245),
+            (settings.render(dpi, dark), 440),
+        )
+        # Keep the capsule's right edge fixed so the undo state expands to the left.
+        right = 698
+        for frame, top in frames:
+            _, panel_top, panel_right, _ = frame.panel.rect(scale)
+            card.alpha_composite(frame.image, (right - panel_right, top - panel_top))
+
+        mask = Image.new("L", card.size)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, card.width - 1, card.height - 1), radius=38, fill=255)
+        canvas.paste(card, (left, 174), mask)
+
+    canvas.convert("RGB").save(path, optimize=True, dpi=(dpi, dpi))
 
 
 def main() -> None:
